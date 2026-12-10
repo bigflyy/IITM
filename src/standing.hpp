@@ -12,7 +12,10 @@
 #define dpotrs_ scipy_dpotrs_
 #define dsyrk_ scipy_dsyrk_
 #define dgemv_ scipy_dgemv_
+#define dtrsm_ scipy_dtrsm_
 #endif
+extern "C" void dtrsm_(const char *, const char *, const char *, const char *, const int *, const int *,
+                       const double *, double *, const int *, double *, const int *);
 extern "C" void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
                        const double *, const int *, const double *, const int *, const double *, double *,
                        const int *);
@@ -280,6 +283,70 @@ struct InnerShell {
 struct StandingBlock {
     RealArray regular, irregular;
     std::vector<double> scale;
+    int marched = 0;
+    double column_spread = 1.;
+    // Move the power-of-two mode scaling to the current radius. Exact in FP64.
+    void rebalance(const std::vector<Wave> &waves) {
+        const int n = regular.rows;
+#pragma omp parallel for schedule(static)
+        for (int i = 0; i < n; ++i) {
+            const double fresh =
+                std::ldexp(1., std::ilogb(std::max({1., std::abs(waves[i].h[0]), std::abs(waves[i].h[1])})));
+            if (fresh == scale[i])
+                continue;
+            const double ratio = scale[i] / fresh;
+            for (int j = 0; j < regular.cols; ++j) {
+                regular(i, j) *= ratio;
+                irregular(i, j) /= ratio;
+            }
+            scale[i] = fresh;
+        }
+    }
+    // Right-multiply the real chart so that regular + i irregular/scale^2 is unitary.
+    // Any invertible column transformation leaves the T-matrix unchanged.
+    double orthonormalize() {
+        const int n = regular.rows, cols = regular.cols;
+        RealArray gram(cols, cols), weighted(n, cols);
+        static const bool balanced = std::getenv("IITM_CHART_METRIC") &&
+                                     std::string(std::getenv("IITM_CHART_METRIC")) == "balanced";
+#pragma omp parallel for schedule(static)
+        for (int j = 0; j < cols; ++j)
+            for (int i = 0; i < n; ++i)
+                weighted(i, j) = balanced ? irregular(i, j) : (irregular(i, j) / scale[i]) / scale[i];
+        // Power-of-two column normalization is exact and removes the growth of
+        // evanescent incident columns before the Gram matrix is formed.
+        double norm_low = 1e300, norm_high = 0.;
+#pragma omp parallel for schedule(static) reduction(min : norm_low) reduction(max : norm_high)
+        for (int j = 0; j < cols; ++j) {
+            double square = 0.;
+            for (int i = 0; i < n; ++i)
+                square += regular(i, j) * regular(i, j) + weighted(i, j) * weighted(i, j);
+            norm_low = std::min(norm_low, square);
+            norm_high = std::max(norm_high, square);
+            const double factor = std::ldexp(1., -std::ilogb(std::sqrt(square)));
+            for (int i = 0; i < n; ++i) {
+                regular(i, j) *= factor;
+                irregular(i, j) *= factor;
+                weighted(i, j) *= factor;
+            }
+        }
+        column_spread = std::sqrt(norm_high / norm_low);
+        const double one = 1., zero = 0.;
+        dsyrk_("U", "T", &cols, &n, &one, regular.data.data(), &n, &zero, gram.data.data(), &cols);
+        dsyrk_("U", "T", &cols, &n, &one, weighted.data.data(), &n, &one, gram.data.data(), &cols);
+        int info = 0;
+        dpotrf_("U", &cols, gram.data.data(), &cols, &info);
+        if (info)
+            throw std::runtime_error("chart Gram factorization failed");
+        double low = gram(0, 0), high = gram(0, 0);
+        for (int j = 1; j < cols; ++j) {
+            low = std::min(low, gram(j, j));
+            high = std::max(high, gram(j, j));
+        }
+        dtrsm_("R", "U", "N", "N", &n, &cols, &one, gram.data.data(), &cols, regular.data.data(), &n);
+        dtrsm_("R", "U", "N", "N", &n, &cols, &one, gram.data.data(), &cols, irregular.data.data(), &n);
+        return high / low;
+    }
     static Z phase(int pol) { return pol ? Z(0, 1) : Z(1, 0); }
     void start(const Matrix &t, const Basis &b, const std::vector<Wave> &waves) {
         int n = t.n;
@@ -423,7 +490,21 @@ struct StandingBlock {
         if (scale.empty()) {
             start(t, b, waves);
             std::vector<Z>().swap(t.a);
+            marched = 0;
         }
+        // A long stretch without a checkpoint lets the real chart become ill
+        // conditioned (2.7e-2 off the FP64 path after 128 of 192 layers at L=85).
+        // Re-orthonormalize it every 32 layers after the last start; a checkpoint
+        // restarts the count, so the shipped intervals (8 to 32 layers) never pay for it.
+        // IITM_ORTHO_EVERY=0 turns it off.
+        static const int ortho_every = std::getenv("IITM_ORTHO_EVERY") ? std::stoi(std::getenv("IITM_ORTHO_EVERY")) : 32;
+        if (ortho_every > 0 && regular.cols == n && marched > 0 && marched % ortho_every == 0) {
+            rebalance(waves);
+            const double spread = orthonormalize();
+            if (std::getenv("IITM_ORTHO_LOG"))
+                std::clog << "chart layer " << marched << " factor spread " << spread << " columns " << column_spread << '\n';
+        }
+        ++marched;
         int q = electric.size();
         auto f = fourier(g, r, theta, L);
         RealArray vt(n, n), vr(q, q);

@@ -63,8 +63,11 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
                    IITM_CUDA_TF32_PRODUCTS="0", OMP_WAIT_POLICY="PASSIVE",
                    OPENBLAS_NUM_THREADS=threads, OMP_NUM_THREADS=threads)
         if device == "cuda" and cuda_chart:
-            # One checkpoint per packet: the chart file continues the march exactly.
+            # One checkpoint per packet: the chart file continues the march exactly,
+            # also into the next stage, whose order it extends.
             env.update(IITM_CUDA_CHART="1", IITM_CHECKPOINT_EVERY=str(packet))
+            if idx:
+                env["IITM_CHART_FROM"] = str(folders[idx - 1])
         elif device == "cuda" and s in (1, 2) and order >= 340:
             env.setdefault("IITM_CUDA_TILE", "512")
         command = [ROOT / "build" / f"iitm_hex_{device}",
@@ -76,7 +79,7 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
         with (folder / f"s{s}p{p}.{device}.log").open("a+b") as log:
             start = log.tell()
             result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
-            if result.returncode and device == "cuda" and "IITM_CUDA_TILE" not in env:
+            if result.returncode and device == "cuda" and not cuda_chart and "IITM_CUDA_TILE" not in env:
                 log.seek(max(start, log.tell() - 2048))
                 tail = log.read().lower()
                 if b"alloc" in tail or b"out of memory" in tail:
@@ -85,9 +88,9 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
             result.check_returncode()
         if saved_layer(path, plan, order, s, p, stop) != end:
             raise RuntimeError(f"Missing layer {end} of {path}")
-        if end == stop:
-            # A finished stage continues from its T checkpoint at the next order.
-            for chart in folder.glob(f"s{s}p{p}.chart*"):
+        if idx and cuda_chart:
+            # The next stage has its own chart now.
+            for chart in folders[idx - 1].glob(f"s{s}p{p}.chart*"):
                 chart.unlink()
         with (output / f"{device}-packets.csv").open("a") as log:
             log.write(f"{int(time.time())},{s},{p},{order},{done},{end},{time.monotonic()-begin:.4f}\n")

@@ -486,6 +486,74 @@ struct DeviceChart {
         active = true;
         marched = 1; // the saved chart is orthonormal
         since = 1;
+        interval = 1; // relearn the interval after a restart
+        basis = &b;
+        return true;
+    }
+    // A chart of a lower order continues at the next stage. Like the T promotion
+    // of the driver, the old solutions have no component on the added modes and
+    // each added mode starts as its own regular wave, so the step is exact.
+    bool promote(const fs::path &path, const std::vector<std::string> &now, int layer, long long stamp,
+                 const Basis &b) {
+        std::ifstream in(path, std::ios::binary);
+        std::string header, count;
+        if (!std::getline(in, header) || !std::getline(in, count))
+            return false;
+        std::istringstream fields(header);
+        std::vector<std::string> saved;
+        for (std::string token; fields >> token;)
+            saved.push_back(token);
+        // IITMCH1 part tag ka index aspect L nr nt sector parity n layer stamp
+        if (saved.size() != 14 || now.size() != 10 || saved[0] != "IITMCH1" || saved[1] != std::to_string(part) ||
+            saved[12] != std::to_string(layer) || saved[13] != std::to_string(stamp))
+            return false;
+        for (int k : {0, 1, 2, 3, 5, 6, 7, 8})
+            if (saved[2 + k] != now[k])
+                return false;
+        // The key counts the whole sector; a mirror part holds only its own modes.
+        const int old_order = std::stoi(saved[6]), n_old = std::stoi(count);
+        const int n = b.ms.size();
+        if (old_order >= std::stoi(now[4]) || n_old >= n ||
+            fs::file_size(path) != size_t(in.tellg()) + size_t(n_old) * sizeof(double) +
+                                         2 * size_t(n_old) * n_old * sizeof(float))
+            return false;
+        // Degree-first ordering: the old basis is the prefix of modes with l <= old order.
+        for (int i = 0; i < n; ++i)
+            if ((b.ms[i].l <= old_order) != (i < n_old))
+                return false;
+        std::vector<double> old_scale(n_old);
+        std::vector<float> old_regular(size_t(n_old) * n_old), old_irregular(size_t(n_old) * n_old);
+        in.read(reinterpret_cast<char *>(old_scale.data()), n_old * sizeof(double));
+        in.read(reinterpret_cast<char *>(old_regular.data()), old_regular.size() * sizeof(float));
+        in.read(reinterpret_cast<char *>(old_irregular.data()), old_irregular.size() * sizeof(float));
+        if (!in)
+            return false;
+        std::vector<int> old_row(n_old); // basis index -> row of the old device order
+        int row = 0;
+        for (int pol : {1, 0})
+            for (int i = 0; i < n_old; ++i)
+                if (b.ms[i].pol == pol)
+                    old_row[i] = row++;
+        set_order(b);
+        scale.assign(n, 1.);
+        std::copy(old_scale.begin(), old_scale.end(), scale.begin());
+        std::vector<float> regular(size_t(n) * n, 0.f), irregular(size_t(n) * n, 0.f);
+        std::vector<int> new_row(n);
+        for (int d = 0; d < n; ++d)
+            new_row[order[d]] = d;
+#pragma omp parallel for schedule(static)
+        for (int j = 0; j < n_old; ++j)
+            for (int i = 0; i < n_old; ++i) {
+                regular[size_t(j) * n + new_row[i]] = old_regular[size_t(j) * n_old + old_row[i]];
+                irregular[size_t(j) * n + new_row[i]] = old_irregular[size_t(j) * n_old + old_row[i]];
+            }
+        for (int k = n_old; k < n; ++k)
+            regular[size_t(k) * n + new_row[k]] = 1.f;
+        cuda_chart_upload(part, n, q, regular, irregular, same_m_pairs(b));
+        active = true;
+        marched = 0; // orthonormalize once with the added columns
+        since = 0;
+        interval = 1;
         basis = &b;
         return true;
     }
@@ -795,7 +863,8 @@ int main(int argc, char **argv) try {
                           (!split || std::max(plus.n, minus.n) <= 4096);
 #ifdef WITH_CUDA
     // Lossless radial layers can march in a real chart that stays on the device.
-    bool chart_mode = device_angles && std::getenv("IITM_CUDA_CHART") && !face_normal && !ri.imag();
+    bool chart_mode = device_angles && std::getenv("IITM_CUDA_CHART") && !std::getenv("IITM_CUDA_CHART_OFF") &&
+                      !face_normal && !ri.imag();
     const int chart_ortho = std::getenv("IITM_CHART_ORTHO") ? std::stoi(std::getenv("IITM_CHART_ORTHO")) : 4;
     if (chart_ortho < 1)
         throw std::invalid_argument("IITM_CHART_ORTHO must be positive");
@@ -815,7 +884,28 @@ int main(int argc, char **argv) try {
                          : charts[0].restore(chart_file(0), chart_key(0), first);
         if (!restored)
             charts[0].active = charts[1].active = false;
-        std::clog << "chart file " << (restored ? "restored" : "not usable") << " at layer " << done << '\n';
+        const char *from = std::getenv("IITM_CHART_FROM");
+        if (!restored && from) {
+            // The driver names the folder of the previous stage when it promotes a block.
+            const fs::path previous = fs::path(from) / (id + ".bin");
+            std::vector<std::string> now;
+            std::istringstream fields(key.str());
+            for (std::string token; fields >> token;)
+                now.push_back(token);
+            if (fs::exists(previous)) {
+                const long long stamp = fs::last_write_time(previous).time_since_epoch().count();
+                auto old_file = [&](int part) { return fs::path(from) / (id + ".chart" + std::to_string(part)); };
+                restored = charts[0].promote(old_file(0), now, done, stamp, first) &&
+                           (!split || charts[1].promote(old_file(1), now, done, stamp, second));
+                if (!restored)
+                    charts[0].active = charts[1].active = false;
+                std::clog << "chart of the previous stage " << (restored ? "promoted" : "not usable") << '\n';
+            }
+        }
+        if (!restored)
+            std::clog << "chart file not usable at layer " << done << '\n';
+        else
+            std::clog << "chart continues at layer " << done << '\n';
     }
     if (chart_mode && !restored && done < std::min(nr, stop)) {
         // A real chart represents an energy-conserving T-matrix only.
@@ -871,12 +961,26 @@ int main(int argc, char **argv) try {
         if (chart_mode) {
             const auto f = fourier(g, radii.x[rad], theta, L);
             int id = 0;
+            bool weights_sent = false;
             auto march = [&](Matrix &part, Basis &b) {
                 auto &chart = charts[id];
                 if (part.n) {
                     if (!chart.active)
                         chart.start(part, b, radii.x[rad]);
-                    chart.layer(b, g, f, tab.half, radii.x[rad], radii.w[rad], id == 0, chart_ortho);
+                    try {
+                        chart.layer(b, g, f, tab.half, radii.x[rad], radii.w[rad], !weights_sent, chart_ortho);
+                    } catch (const std::runtime_error &e) {
+                        if (std::string(e.what()).find("chart Gram") == std::string::npos)
+                            throw;
+                        // The FP32 chart lost its basis. Run this packet again on the
+                        // standard CUDA layers from the last T checkpoint.
+                        std::clog << e.what() << "; this process continues on the standard CUDA layers\n";
+                        setenv("IITM_CUDA_CHART_OFF", "1", 1);
+                        close(lock.fd);
+                        execv("/proc/self/exe", argv);
+                        throw std::runtime_error("cannot restart on the standard CUDA layers");
+                    }
+                    weights_sent = true;
                     if (checkpoint) {
                         chart.finish(part, b);
                         for (Z v : part.a)
@@ -914,9 +1018,9 @@ int main(int argc, char **argv) try {
 #ifdef WITH_CUDA
             if (chart_mode && rad + 1 == std::min(nr, stop) && rad + 1 < nr) {
                 done = rad + 1;
-                charts[0].save(chart_file(0), chart_key(0));
-                if (split)
-                    charts[1].save(chart_file(1), chart_key(1));
+                for (int part : {0, 1})
+                    if (charts[part].active)
+                        charts[part].save(chart_file(part), chart_key(part));
             }
             if (chart_mode && rad + 1 == nr)
                 for (int part : {0, 1})

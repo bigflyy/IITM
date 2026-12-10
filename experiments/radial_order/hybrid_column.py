@@ -22,7 +22,7 @@ from run import acquire_gpu, gpu_processes, write
 SECTORS = [(s, p) for s in (1, 2, 3, 0) for p in (1, 0)]
 
 
-def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads):
+def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cuda_chart=False, packet=32):
     stages = plan["stages"]
     nr, nt = plan["nr"], plan["nt"]
     order_avg = plan["contraction_order"]
@@ -35,7 +35,9 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads):
                    for k in ("ka", "index", "aspect", "wavelength"))):
         raise ValueError("Invalid column plan or radial schedule")
 
-    devices = ["cpu"] if cpu_only else ["cpu", "cuda"]
+    # The device chart makes a CUDA layer far cheaper than a CPU layer, so the
+    # card takes every block instead of sharing them with a CPU worker.
+    devices = ["cpu"] if cpu_only else (["cuda"] if cuda_chart else ["cpu", "cuda"])
     for name in ["compact_so3", *(f"iitm_hex_{d}" for d in devices)]:
         if not (ROOT / "build" / name).is_file():
             raise FileNotFoundError(f"Build {name} before starting")
@@ -54,13 +56,16 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads):
         if idx and not path.exists():
             done = stages[idx - 1][1]
             promote(folders[idx - 1] / path.name, path, order, done, s)
-        end = min(stop, done + 32)
+        end = min(stop, done + (packet if device == "cuda" else 32))
         threads = str(cpu_threads if device == "cpu" else host_threads)
         env = dict(os.environ, IITM_FAST_LAYERS="1", IITM_LAYER_RULE="radial",
                    IITM_CHECKPOINT_EVERY="16", IITM_CUDA_3M_PRODUCTS="1",
                    IITM_CUDA_TF32_PRODUCTS="0", OMP_WAIT_POLICY="PASSIVE",
                    OPENBLAS_NUM_THREADS=threads, OMP_NUM_THREADS=threads)
-        if device == "cuda" and s in (1, 2) and order >= 340:
+        if device == "cuda" and cuda_chart:
+            # One checkpoint per packet: the chart file continues the march exactly.
+            env.update(IITM_CUDA_CHART="1", IITM_CHECKPOINT_EVERY=str(packet))
+        elif device == "cuda" and s in (1, 2) and order >= 340:
             env.setdefault("IITM_CUDA_TILE", "512")
         command = [ROOT / "build" / f"iitm_hex_{device}",
                    *map(str, (plan["ka"], plan["index"], plan["aspect"], order, nr, nt, s, p)),
@@ -80,6 +85,10 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads):
             result.check_returncode()
         if saved_layer(path, plan, order, s, p, stop) != end:
             raise RuntimeError(f"Missing layer {end} of {path}")
+        if end == stop:
+            # A finished stage continues from its T checkpoint at the next order.
+            for chart in folder.glob(f"s{s}p{p}.chart*"):
+                chart.unlink()
         with (output / f"{device}-packets.csv").open("a") as log:
             log.write(f"{int(time.time())},{s},{p},{order},{done},{end},{time.monotonic()-begin:.4f}\n")
 
@@ -145,9 +154,15 @@ def main():
     parser.add_argument("--cpu-threads", type=int, default=8)
     parser.add_argument("--host-threads", type=int, default=6, help="Host threads for the CUDA worker")
     parser.add_argument("--average-threads", type=int, default=12)
+    parser.add_argument("--cuda-chart", action="store_true",
+                        help="Lossless layers in an FP32 real chart on the card; the card takes all blocks")
+    parser.add_argument("--packet", type=int, default=32,
+                        help="Layers per CUDA process and shared-GPU lock (128 suits --cuda-chart)")
     args = parser.parse_args()
-    if min(args.cpu_threads, args.host_threads, args.average_threads) < 1:
-        parser.error("Thread counts must be positive")
+    if min(args.cpu_threads, args.host_threads, args.average_threads, args.packet) < 1:
+        parser.error("Thread counts and the packet length must be positive")
+    if args.cuda_chart and args.cpu_only:
+        parser.error("--cuda-chart needs the card")
     plan = json.loads(args.plan.read_text())
     output = args.output.resolve()
     if not args.resume:
@@ -162,7 +177,8 @@ def main():
                 return
         else:
             write(manifest, plan)
-        solve(plan, output, args.cpu_only, args.cpu_threads, args.host_threads, args.average_threads)
+        solve(plan, output, args.cpu_only, args.cpu_threads, args.host_threads, args.average_threads,
+              args.cuda_chart, args.packet)
 
 
 if __name__ == "__main__":

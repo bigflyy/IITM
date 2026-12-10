@@ -20,7 +20,7 @@ COMMON = $(CXXFLAGS) -std=c++17 -fopenmp $(BLAS_CPPFLAGS)
 BUILD = build
 MSTM = third_party/mstm
 HEADERS = src/material.hpp src/dense_layer.hpp src/special.hpp src/standing.hpp src/dense.hpp
-HEX_HEADERS = src/grouped_material.hpp src/prism_normal.hpp src/interface_layer.hpp
+HEX_HEADERS = src/chart_cuda.hpp src/grouped_material.hpp src/prism_normal.hpp src/interface_layer.hpp
 CORE = src/hex.cpp src/dense.cpp
 
 .PHONY: all check check-cuda
@@ -44,7 +44,7 @@ $(BUILD)/iitm_mesh_cpu: src/mesh.cpp src/dense.cpp $(HEADERS) | $(BUILD)
 $(BUILD)/iitm_mesh_cuda: src/mesh.cpp src/dense.cpp $(HEADERS) $(BUILD)/dense_cuda.o | $(BUILD)
 	$(CXX) $(COMMON) -DWITH_CUDA src/mesh.cpp src/dense.cpp $(BUILD)/dense_cuda.o $(OPENBLAS) -lcusolver -lcublas -lcudart -ldl -o $@
 
-$(BUILD)/dense_cuda.o: src/dense_cuda.cu src/fast_cuda.hpp src/dense.hpp src/mesh_cuda.hpp src/mesh_cuda_kernels.inc | $(BUILD)
+$(BUILD)/dense_cuda.o: src/dense_cuda.cu src/chart_cuda.inc src/chart_cuda.hpp src/fast_cuda.hpp src/dense.hpp src/mesh_cuda.hpp src/mesh_cuda_kernels.inc | $(BUILD)
 	$(NVCC) -O3 -Xcompiler=-fopenmp -std=c++17 -arch=$(ARCH) -c $< -o $@
 
 $(BUILD)/check_shifted_sphere: tests/shifted_sphere.cpp src/interface_layer.hpp $(HEADERS) src/dense.cpp | $(BUILD)

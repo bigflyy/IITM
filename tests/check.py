@@ -393,12 +393,70 @@ def check_cuda_angles(folder):
                                      1e-5*np.linalg.norm(outputs[0]))
 
 
+def run_block(folder, sector, stops, backend="cpu", rule="midpoint", env_extra=None, order=24, layers=48,
+              nodes=96):
+    """Run one block in packets ending at each of stops; return its T block."""
+    env = dict(os.environ, OPENBLAS_NUM_THREADS="2", OMP_NUM_THREADS="2")
+    for name in ("IITM_FAST_LAYERS", "IITM_CUDA_CHART", "IITM_ORTHO_EVERY", "IITM_FULL_SECTORS"):
+        env.pop(name, None)
+    env.update(env_extra or {})
+    folder.mkdir(parents=True, exist_ok=True)
+    for stop in stops:
+        cmd = [here / f"iitm_hex_{backend}", "6", "1.3116", "1.6495721976846451", str(order), str(layers),
+               str(nodes), str(sector), "0", backend, folder, str(stop), rule]
+        subprocess.run(cmd, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with (folder / f"s{sector}p0.bin").open("rb") as f:
+        f.readline()
+        assert int(f.readline()) == stops[-1]
+        return np.fromfile(f, np.complex128)
+
+
+def check_long_real_stretch(folder):
+    """The CPU real chart stays accurate over a long stretch without checkpoints."""
+    reference = run_block(folder / "stretch-ref", 1, [48])
+    fast = run_block(folder / "stretch-fast", 1, [48],
+                     env_extra=dict(IITM_FAST_LAYERS="1", IITM_CHECKPOINT_EVERY="1000", IITM_ORTHO_EVERY="8"))
+    error = np.linalg.norm(fast - reference) / np.linalg.norm(reference)
+    assert error < 1e-11, error
+    return error
+
+
+def check_cuda_chart(folder):
+    """FP32 device chart against the FP64 layers, in one process and in packets
+    that continue through the chart file or, without it, through the T checkpoint."""
+    worst = 0.
+    for sector, rule in ((1, "midpoint"), (0, "midpoint"), (2, "fitted"), (3, "fitted")):
+        reference = run_block(folder / f"chart-ref-{sector}", sector, [48], rule=rule)
+        chart = dict(IITM_FAST_LAYERS="1", IITM_CUDA_CHART="1", IITM_CHECKPOINT_EVERY="1000")
+        single = run_block(folder / f"chart-one-{sector}", sector, [48], "cuda", rule, chart)
+        packets = run_block(folder / f"chart-packets-{sector}", sector, [13, 30, 48], "cuda", rule,
+                            dict(chart, IITM_CHECKPOINT_EVERY="7"))
+        assert not list((folder / f"chart-packets-{sector}").glob("*.chart*")), "finished block kept a chart file"
+        for value in (single, packets):
+            error = np.linalg.norm(value - reference) / np.linalg.norm(reference)
+            assert error < 1e-5, (sector, rule, error)
+            worst = max(worst, error)
+    # Without the chart file the next packet starts from the lossless T checkpoint.
+    folder_t = folder / "chart-from-t"
+    run_block(folder_t, 1, [20], "cuda", "midpoint", chart)
+    for leftover in folder_t.glob("*.chart*"):
+        leftover.unlink()
+    from_t = run_block(folder_t, 1, [48], "cuda", "midpoint", chart)
+    reference = run_block(folder / "chart-ref-1b", 1, [48])
+    error = np.linalg.norm(from_t - reference) / np.linalg.norm(reference)
+    # The fallback inherits the FP32 rounding of the saved T (about 1e-5 here).
+    assert error < 5e-5, error
+    return max(worst, error)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
         if sys.argv[1:] == ["--cuda"]:
             check_cuda_angles(folder)
-            print("CUDA angular recurrence, mirror, tiling and checkpoint checks passed")
+            chart = check_cuda_chart(folder)
+            print(f"CUDA angular recurrence, mirror, tiling and checkpoint checks passed; "
+                  f"FP32 device chart error {chart:.2e}")
             sys.exit(0)
         quadrature_support(folder)
         reduced = reduced_shell_error(folder)
@@ -413,6 +471,8 @@ if __name__ == "__main__":
         check_midpoint_checkpoint(folder)
         check_standing_restart(folder)
         check_chart_selection(folder)
+        stretch = check_long_real_stretch(folder)
+        print(f"Real chart over 48 layers without checkpoints: {stretch:.2e}")
         print(
             f"Mirror and restart error {mirror:.3e}, mixed checkpoint error {handoff:.3e}, "
             f"compact average maximum difference {compact:.3e}, reduced shells {reduced:.3e}"

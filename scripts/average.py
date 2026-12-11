@@ -26,7 +26,7 @@ def blocks(folder):
             magic, ka, index, aspect, L, nr, nt, sector, parity, n = h
             L, nr, n = map(int, (L, nr, n))
             if (
-                magic not in ("IITMHEX1", "IITMHEX2", "IITMHEX3", "IITMFAC1", "IITMFAC2")
+                magic not in ("IITMHEX1", "IITMHEX2", "IITMHEX3", "IITMHEX4", "IITMFAC1", "IITMFAC2")
                 or (int(sector), int(parity), done) != (s, p, nr)
                 or (seen and seen != h[:7])
             ):

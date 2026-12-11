@@ -35,7 +35,9 @@ def saved_layer(path, plan, order, sector, parity, stop):
         header = stream.readline().split()
         layer = int(stream.readline())
         offset = stream.tell()
-    fmt = b"IITMHEX3" if plan.get("radial_grid") == "midpoint" else b"IITMHEX2"
+    # IITMHEX4: midpoint grid with polar counts frozen per radial panel (IITM_POLAR_FROZEN=1).
+    frozen = os.environ.get("IITM_POLAR_FROZEN") == "1"
+    fmt = (b"IITMHEX4" if frozen else b"IITMHEX3") if plan.get("radial_grid") == "midpoint" else b"IITMHEX2"
     modes = sum((l-sector)//6 - (-l-1-sector)//6 for l in range(1, order+1))
     if (len(header) != 10 or header[0] != fmt
             or tuple(map(float, header[1:4])) != (plan["ka"], plan["index"], plan["aspect"])

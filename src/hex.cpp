@@ -39,16 +39,28 @@ const Grid &unit_panel(int nodes) {
 }
 // Composite quadrature. Put interfaces on panel boundaries and smooth the polar
 // endpoints where the arc on a sphere first meets a vertex or face of the solid.
-Grid panels(int count, std::vector<double> cuts, bool smooth, bool midpoint = false) {
+// count_cuts, when given, are the cuts the node count of each panel is taken from
+// (same number and order as cuts); the nodes themselves follow cuts.
+Grid panels(int count, std::vector<double> cuts, bool smooth, bool midpoint = false,
+            std::vector<double> count_cuts = {}) {
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    if (!count_cuts.empty()) {
+        std::sort(count_cuts.begin(), count_cuts.end());
+        count_cuts.erase(std::unique(count_cuts.begin(), count_cuts.end()), count_cuts.end());
+        if (count_cuts.size() != cuts.size())
+            throw std::runtime_error("count cuts do not match the panel cuts");
+    } else {
+        count_cuts = cuts;
+    }
     int n = int(cuts.size()) - 1;
     if (n < 1 || count < 2 * n)
         throw std::runtime_error("too few quadrature nodes for panels");
     int remaining = count - 2 * n, assigned = 0;
     Grid g;
     for (int j = 0; j < n; j++) {
-        int cumulative = std::lround(remaining * (cuts[j + 1] - cuts.front()) / (cuts.back() - cuts.front()));
+        int cumulative = std::lround(remaining * (count_cuts[j + 1] - count_cuts.front()) /
+                                     (count_cuts.back() - count_cuts.front()));
         int nodes = 2 + cumulative - assigned;
         assigned = cumulative;
         double width = cuts[j + 1] - cuts[j];
@@ -88,7 +100,18 @@ Grid normal_polar_panels(int count, std::vector<double> cuts) {
     }
     return grid;
 }
-Grid polar_grid(const Geometry &g, double r, int nt) {
+// Radii where the sphere meets a face, an edge or a vertex of the column: the
+// radial panel boundaries of the fitted and midpoint rules.
+std::vector<double> radial_cuts(const Geometry &g) {
+    const double rmin = std::min(g.halfheight, g.apothem), hi = std::hypot(g.side, g.halfheight);
+    std::vector<double> cuts{rmin, hi};
+    for (double r : {g.side, g.halfheight, std::hypot(g.apothem, g.halfheight)})
+        if (r > rmin && r < hi)
+            cuts.push_back(r);
+    std::sort(cuts.begin(), cuts.end());
+    return cuts;
+}
+std::vector<double> polar_cuts(const Geometry &g, double r) {
     std::vector<double> cuts{-1., 0.};
     if (g.face_normal)
         for (double d : {g.side, g.apothem})
@@ -98,7 +121,44 @@ Grid polar_grid(const Geometry &g, double r, int nt) {
     for (double d : {g.side, g.apothem})
         if (d < r)
             cuts.push_back(-std::sqrt(std::max(0., 1 - d * d / (r * r))));
-    auto half = g.face_normal ? normal_polar_panels(nt / 2, cuts) : panels(nt / 2, cuts, true);
+    return cuts;
+}
+Grid polar_grid(const Geometry &g, double r, int nt) {
+    const auto cuts = polar_cuts(g, r);
+    // IITM_POLAR_FROZEN=1: keep the node count of every polar panel constant inside the
+    // radial panel that holds r, in proportion to the panel's largest width over that
+    // radial panel. The default re-rounds the counts at every radius; the counts then
+    // change inside radial panels (about 1750 times at ka = 200, nt = 1920), and the
+    // material integrals jump there, which spoils the smooth h^2 error of the radial
+    // midpoint rule. (Counts taken from the widths at the middle radius starve panels
+    // that are narrow there: 12% off at ka = 20, nt = 192.)
+    static const bool frozen = std::getenv("IITM_POLAR_FROZEN") && std::string(std::getenv("IITM_POLAR_FROZEN")) == "1";
+    std::vector<double> count_cuts;
+    if (frozen && !g.face_normal) {
+        const auto rc = radial_cuts(g);
+        size_t j = 0;
+        while (j + 2 < rc.size() && r >= rc[j + 1])
+            ++j;
+        // Same polar cuts (same number, same order) at every radius inside the radial panel.
+        std::vector<double> widest;
+        const int samples = 64;
+        for (int k = 0; k < samples; ++k) {
+            auto c = polar_cuts(g, rc[j] + (rc[j + 1] - rc[j]) * (k + .5) / samples);
+            std::sort(c.begin(), c.end());
+            c.erase(std::unique(c.begin(), c.end()), c.end());
+            if (widest.empty())
+                widest.assign(c.size() - 1, 0.);
+            if (c.size() - 1 != widest.size())
+                throw std::runtime_error("polar panels change inside a radial panel");
+            for (size_t p = 0; p + 1 < c.size(); ++p)
+                widest[p] = std::max(widest[p], c[p + 1] - c[p]);
+        }
+        // panels() uses only differences of count_cuts: cumulative widest widths.
+        count_cuts.push_back(0.);
+        for (double w : widest)
+            count_cuts.push_back(count_cuts.back() + w);
+    }
+    auto half = g.face_normal ? normal_polar_panels(nt / 2, cuts) : panels(nt / 2, cuts, true, false, count_cuts);
     // Keep the original panel abscissae and weights. Outside the prism all
     // material Fourier coefficients vanish, for every pair of modes.
     size_t kept = 0;
@@ -788,20 +848,23 @@ int main(int argc, char **argv) try {
     fs::create_directories(dir);
     const std::string id = "s" + std::to_string(sector) + "p" + std::to_string(parity);
     FileLock lock(dir / (id + ".lock"));
-    std::ostringstream key;
-    key << std::setprecision(17) << (face_normal ? "IITMFAC" : "IITMHEX") << (midpoint ? "3 " : (fitted ? "2 " : "1 ")) << ka << ' ' << index_token(ri) << ' ' << aspect
-        << ' ' << L << ' ' << nr << ' ' << nt << ' ' << sector << ' ' << parity << ' ' << n;
     double flat = ka * std::cbrt(4 * M_PI / (3 * (std::sqrt(3.) / 2) * aspect));
     Geometry g{flat / std::sqrt(3.), flat / 2, flat * aspect / 2, ri.real(), ri.imag(), face_normal, nt};
+    // IITM_POLAR_FROZEN=1 (see polar_grid) is defined for the midpoint grid of a column: for a
+    // plate the apothem radius is not a radial cut, so the polar panels change inside a radial panel.
+    const bool polar_frozen = std::getenv("IITM_POLAR_FROZEN") && std::string(std::getenv("IITM_POLAR_FROZEN")) == "1";
+    if (polar_frozen && (!midpoint || g.halfheight < g.apothem))
+        throw std::invalid_argument("IITM_POLAR_FROZEN=1 needs the midpoint radial grid of a column (aspect >= 1)");
+    // Format 4 = midpoint grid with frozen polar counts; a checkpoint of one polar rule is
+    // never continued under the other.
+    std::ostringstream key;
+    key << std::setprecision(17) << (face_normal ? "IITMFAC" : "IITMHEX")
+        << (midpoint ? (polar_frozen ? "4 " : "3 ") : (fitted ? "2 " : "1 ")) << ka << ' ' << index_token(ri) << ' ' << aspect
+        << ' ' << L << ' ' << nr << ' ' << nt << ' ' << sector << ' ' << parity << ' ' << n;
     double rmin = std::min(g.halfheight, g.apothem);
     Grid radii, theta;
     if (fitted) {
-        double hi = std::hypot(g.side, g.halfheight);
-        std::vector<double> cuts{rmin, hi};
-        for (double r : {g.side, g.halfheight, std::hypot(g.apothem, g.halfheight)})
-            if (r > rmin && r < hi)
-                cuts.push_back(r);
-        radii = panels(nr, cuts, false, midpoint);
+        radii = panels(nr, radial_cuts(g), false, midpoint);
     } else {
         radii = gauss(nr, rmin, std::hypot(g.side, g.halfheight));
         theta = gauss(nt, -1, 1);

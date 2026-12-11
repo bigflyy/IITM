@@ -42,9 +42,12 @@ __global__ void chart_assemble(const ChartMode *modes, int n, int q, int eigen, 
         return;
     const int ty = threadIdx.y, tx = threadIdx.x;
     const int i = chart_tile * a + ty, j = chart_tile * b + tx;
-    __shared__ float ru[chart_tile][chart_chunk], rv[chart_tile][chart_chunk], rd[chart_tile][chart_chunk];
-    __shared__ float cu[chart_tile][chart_chunk], cv[chart_tile][chart_chunk], cd[chart_tile][chart_chunk];
-    __shared__ float mu[chart_tile][chart_chunk], mv[chart_tile][chart_chunk], md[chart_tile][chart_chunk];
+    // One padding column: the inner loops read [tx][t] and [ty][t] for a fixed t, so without
+    // it the 16 values of tx in a warp all hit the same shared-memory bank (16-way conflict).
+    constexpr int pitch = chart_chunk + 1;
+    __shared__ float ru[chart_tile][pitch], rv[chart_tile][pitch], rd[chart_tile][pitch];
+    __shared__ float cu[chart_tile][pitch], cv[chart_tile][pitch], cd[chart_tile][pitch];
+    __shared__ float mu[chart_tile][pitch], mv[chart_tile][pitch], md[chart_tile][pitch];
     const bool active = i < n && j < n && i <= j;
     int row_m = 0, col_m = 0, row_pol = 0, col_pol = 0;
     if (active) {

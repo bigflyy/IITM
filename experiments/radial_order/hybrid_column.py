@@ -22,7 +22,8 @@ from run import acquire_gpu, gpu_processes, write
 SECTORS = [(s, p) for s in (1, 2, 3, 0) for p in (1, 0)]
 
 
-def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cuda_chart=False, packet=32):
+def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cuda_chart=False, packet=32,
+          chart_save=128):
     stages = plan["stages"]
     nr, nt = plan["nr"], plan["nt"]
     order_avg = plan["contraction_order"]
@@ -65,7 +66,9 @@ def solve(plan, output, cpu_only, cpu_threads, host_threads, average_threads, cu
         if device == "cuda" and cuda_chart:
             # One checkpoint per packet: the chart file continues the march exactly,
             # also into the next stage, whose order it extends.
-            env.update(IITM_CUDA_CHART="1", IITM_CHECKPOINT_EVERY=str(packet))
+            # Chart-only saves inside the process keep restart points without the T conversion.
+            env.update(IITM_CUDA_CHART="1", IITM_CHECKPOINT_EVERY=str(packet),
+                       IITM_CHART_SAVE_EVERY=str(chart_save))
             if idx:
                 env["IITM_CHART_FROM"] = str(folders[idx - 1])
         elif device == "cuda" and s in (1, 2) and order >= 340:
@@ -160,10 +163,16 @@ def main():
     parser.add_argument("--cuda-chart", action="store_true",
                         help="Lossless layers in an FP32 real chart on the card; the card takes all blocks")
     parser.add_argument("--packet", type=int, default=32,
-                        help="Layers per CUDA process and shared-GPU lock (128 suits --cuda-chart)")
+                        help="Layers per CUDA process and shared-GPU lock (with --cuda-chart, 1200 runs each "
+                             "stage in one process; --chart-save keeps the restart points)")
+    parser.add_argument("--chart-save", type=int, default=128,
+                        help="With --cuda-chart: layers between chart-only saves inside a CUDA process "
+                             "(no T conversion, no T file); a restart continues from the last one. 0 = off")
     args = parser.parse_args()
     if min(args.cpu_threads, args.host_threads, args.average_threads, args.packet) < 1:
         parser.error("Thread counts and the packet length must be positive")
+    if args.chart_save < 0:
+        parser.error("--chart-save must not be negative")
     if args.cuda_chart and args.cpu_only:
         parser.error("--cuda-chart needs the card")
     plan = json.loads(args.plan.read_text())
@@ -181,7 +190,7 @@ def main():
         else:
             write(manifest, plan)
         solve(plan, output, args.cpu_only, args.cpu_threads, args.host_threads, args.average_threads,
-              args.cuda_chart, args.packet)
+              args.cuda_chart, args.packet, args.chart_save)
 
 
 if __name__ == "__main__":

@@ -936,6 +936,10 @@ int main(int argc, char **argv) try {
     // this extra allocation; larger mirror pairs use the host-backed path.
     const bool resident = !std::getenv("IITM_CUDA_HOST_MATRIX") &&
                           (!split || std::max(plus.n, minus.n) <= 4096);
+    // Checkpoints fall every IITM_CHECKPOINT_EVERY layers counted from this layer. The device
+    // chart counts from the first layer of the process, so a driver packet that starts at a
+    // stage boundary writes one checkpoint at its end instead of one more in its middle.
+    int checkpoint_from = 0;
 #ifdef WITH_CUDA
     // Lossless radial layers can march in a real chart that stays on the device.
     bool chart_mode = device_angles && std::getenv("IITM_CUDA_CHART") && !std::getenv("IITM_CUDA_CHART_OFF") &&
@@ -946,28 +950,63 @@ int main(int argc, char **argv) try {
     // Precision of the chart -> T conversion. The complex FP32 LU is about 6x off the march
     // itself at ka = 200 (9e-5 vs 1.4e-5 after 120 layers, L = 200); the FP64 solve costs
     // about 6x the FP32 one. "final" (default) uses FP64 only for the block's finished T,
-    // which the average reads; a later process continues from the chart file, not from that T.
+    // which the average reads; a later process continues from the chart file saved beside
+    // every other T checkpoint, not from that T.
     const std::string chart_finish = std::getenv("IITM_CHART_FINISH") ? std::getenv("IITM_CHART_FINISH") : "final";
     if (chart_finish != "final" && chart_finish != "fp64" && chart_finish != "fp32")
         throw std::invalid_argument("IITM_CHART_FINISH expects final, fp64 or fp32");
     DeviceChart charts[2];
     charts[1].part = 1;
-    // A chart file continues the march when it belongs to this exact T checkpoint.
-    auto chart_key = [&](int part) {
+    // A chart file continues the march when it belongs to this exact T checkpoint: it names the
+    // layer it was saved at and the file time of the T checkpoint it continues. A chart-only save
+    // (IITM_CHART_SAVE_EVERY) names a later layer than the T checkpoint, which is unchanged since.
+    auto chart_key = [&](int part, int layer) {
         const auto stamp = fs::exists(file) ? fs::last_write_time(file).time_since_epoch().count() : 0;
-        return "IITMCH1 " + std::to_string(part) + " " + key.str() + " " + std::to_string(done) + " " +
+        return "IITMCH1 " + std::to_string(part) + " " + key.str() + " " + std::to_string(layer) + " " +
                std::to_string(stamp);
     };
     auto chart_file = [&](int part) { return dir / (id + ".chart" + std::to_string(part)); };
+    // The layer of a chart-only save that continues the current T checkpoint, or -1.
+    auto saved_chart_layer = [&](int part) {
+        std::ifstream in(chart_file(part), std::ios::binary);
+        std::string header;
+        if (!std::getline(in, header))
+            return -1;
+        const std::string head = "IITMCH1 " + std::to_string(part) + " " + key.str() + " ";
+        if (header.compare(0, head.size(), head))
+            return -1;
+        std::istringstream rest(header.substr(head.size()));
+        long long layer = -1;
+        std::string stamp;
+        if (!(rest >> layer >> stamp) || layer <= done || layer >= std::min(nr, stop) ||
+            header != chart_key(part, int(layer)))
+            return -1;
+        return int(layer);
+    };
+    const int chart_save = std::getenv("IITM_CHART_SAVE_EVERY") ? std::stoi(std::getenv("IITM_CHART_SAVE_EVERY")) : 0;
+    if (chart_save < 0)
+        throw std::invalid_argument("IITM_CHART_SAVE_EVERY must not be negative");
     bool restored = false;
-    if (chart_mode && done > 0 && done < std::min(nr, stop)) {
-        restored = split ? charts[0].restore(chart_file(0), chart_key(0), first) &&
-                               charts[1].restore(chart_file(1), chart_key(1), second)
-                         : charts[0].restore(chart_file(0), chart_key(0), first);
+    if (chart_mode && done < std::min(nr, stop)) {
+        const int later = saved_chart_layer(0);
+        if (later > done && (!split || saved_chart_layer(1) == later)) {
+            restored = split ? charts[0].restore(chart_file(0), chart_key(0, later), first) &&
+                                   charts[1].restore(chart_file(1), chart_key(1, later), second)
+                             : charts[0].restore(chart_file(0), chart_key(0, later), first);
+            if (restored) {
+                std::clog << "chart-only save continues at layer " << later << " (T checkpoint at " << done
+                          << ")\n";
+                done = later;
+            }
+        }
+        if (!restored && done > 0)
+            restored = split ? charts[0].restore(chart_file(0), chart_key(0, done), first) &&
+                                   charts[1].restore(chart_file(1), chart_key(1, done), second)
+                             : charts[0].restore(chart_file(0), chart_key(0, done), first);
         if (!restored)
             charts[0].active = charts[1].active = false;
         const char *from = std::getenv("IITM_CHART_FROM");
-        if (!restored && from) {
+        if (!restored && from && done > 0) {
             // The driver names the folder of the previous stage when it promotes a block.
             const fs::path previous = fs::path(from) / (id + ".bin");
             std::vector<std::string> now;
@@ -984,9 +1023,9 @@ int main(int argc, char **argv) try {
                 std::clog << "chart of the previous stage " << (restored ? "promoted" : "not usable") << '\n';
             }
         }
-        if (!restored)
+        if (!restored && done > 0)
             std::clog << "chart file not usable at layer " << done << '\n';
-        else
+        else if (restored)
             std::clog << "chart continues at layer " << done << '\n';
     }
     if (chart_mode && !restored && done < std::min(nr, stop)) {
@@ -1001,6 +1040,7 @@ int main(int argc, char **argv) try {
             chart_mode = false;
         }
     }
+    checkpoint_from = chart_mode ? done : 0;
 #endif
     for (int rad = done; rad < std::min(nr, stop); rad++) {
         auto tic = Clock::now();
@@ -1015,7 +1055,8 @@ int main(int argc, char **argv) try {
 #endif
         if (fitted)
             tab = angular(ms, theta);
-        const bool checkpoint = (rad + 1) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop);
+        const bool checkpoint =
+            (rad + 1 - checkpoint_from) % checkpoint_every == 0 || rad + 1 == std::min(nr, stop);
         const bool save_work = native_packet && checkpoint && rad + 1 < std::min(nr, stop);
         auto advance = [&](Matrix &part, Basis &b, StandingBlock &chart) {
             if (standing && part.n) {
@@ -1077,6 +1118,19 @@ int main(int argc, char **argv) try {
                 march(minus, second);
             } else
                 march(T, first);
+            // Chart-only save: a restart continues here without the T conversion and the T file.
+            if (chart_save && !checkpoint && (rad + 1 - checkpoint_from) % chart_save == 0) {
+                const auto saved = Clock::now();
+                for (int part : {0, 1})
+                    if (charts[part].active)
+                        charts[part].save(chart_file(part), chart_key(part, rad + 1));
+                std::clog << "chart-only save at layer " << rad + 1 << " seconds "
+                          << std::chrono::duration<double>(Clock::now() - saved).count() << '\n';
+                // Test hook: end the process right after this save, as a crash would.
+                const char *crash = std::getenv("IITM_TEST_EXIT_AFTER_SAVE");
+                if (crash && std::stoi(crash) == rad + 1)
+                    std::_Exit(3);
+            }
         } else
 #endif
         if (split) {
@@ -1098,15 +1152,17 @@ int main(int argc, char **argv) try {
                 throw std::runtime_error("checkpoint write failed");
             fs::rename(temp, file);
 #ifdef WITH_CUDA
-            if (chart_mode && rad + 1 == std::min(nr, stop) && rad + 1 < nr) {
-                done = rad + 1;
+            // Every T checkpoint of the chart saves the chart too: the new T file makes older
+            // chart files unusable, and a restart from the chart keeps the FP32 detail.
+            if (chart_mode && rad + 1 < nr)
                 for (int part : {0, 1})
                     if (charts[part].active)
-                        charts[part].save(chart_file(part), chart_key(part));
-            }
+                        charts[part].save(chart_file(part), chart_key(part, rad + 1));
             if (chart_mode && rad + 1 == nr)
-                for (int part : {0, 1})
+                for (int part : {0, 1}) {
                     fs::remove(chart_file(part));
+                    fs::remove(chart_file(part).string() + ".tmp"); // left by a crash during a save
+                }
 #endif
             if (has_work || native_packet)
                 fs::remove(work_file);

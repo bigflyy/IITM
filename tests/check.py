@@ -446,7 +446,46 @@ def check_cuda_chart(folder):
     error = np.linalg.norm(from_t - reference) / np.linalg.norm(reference)
     # The fallback inherits the FP32 rounding of the saved T (about 1e-5 here).
     assert error < 5e-5, error
-    return max(worst, error)
+    worst = max(worst, error)
+    # Chart-only saves: a process that ends after the save at layer 25 (T checkpoint at 13)
+    # continues from it, for a full and a mirror-split sector; FP64 and FP32 T conversion.
+    for sector in (1, 0):
+        reference = run_block(folder / f"chart-save-ref-{sector}", sector, [48])
+        saving = dict(chart, IITM_CHART_SAVE_EVERY="6")
+        resumed = folder / f"chart-save-{sector}"
+        run_block(resumed, sector, [13], "cuda", "midpoint", saving)
+        cmd = [here / "iitm_hex_cuda", "6", "1.3116", "1.6495721976846451", "24", "48", "96", str(sector), "0",
+               "cuda", resumed, "48", "midpoint"]
+        env = dict(os.environ, OPENBLAS_NUM_THREADS="2", OMP_NUM_THREADS="2")
+        for name in ("IITM_FAST_LAYERS", "IITM_CUDA_CHART", "IITM_ORTHO_EVERY", "IITM_FULL_SECTORS"):
+            env.pop(name, None)  # as run_block does
+        env.update(saving, IITM_TEST_EXIT_AFTER_SAVE="25")
+        ended = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert ended.returncode == 3, ended.returncode
+        with (resumed / f"s{sector}p0.bin").open("rb") as f:
+            f.readline()
+            assert int(f.readline()) == 13, "the crashed process wrote a T checkpoint"
+        log = folder / f"chart-save-{sector}.log"
+        env.pop("IITM_TEST_EXIT_AFTER_SAVE")
+        with log.open("w") as out:
+            subprocess.run(cmd, env=env, check=True, stdout=out, stderr=subprocess.STDOUT)
+        assert "chart-only save continues at layer 25" in log.read_text(), log.read_text()[-500:]
+        assert not list(resumed.glob("*.chart*")), "finished block kept a chart file"
+        with (resumed / f"s{sector}p0.bin").open("rb") as f:
+            f.readline()
+            assert int(f.readline()) == 48
+            value = np.fromfile(f, np.complex128)
+        error = np.linalg.norm(value - reference) / np.linalg.norm(reference)
+        assert error < 1e-5, (sector, error)
+        worst = max(worst, error)
+        fp32 = run_block(folder / f"chart-save-fp32-{sector}", sector, [48], "cuda", "midpoint",
+                         dict(saving, IITM_CHART_FINISH="fp32"))
+        error = np.linalg.norm(fp32 - reference) / np.linalg.norm(reference)
+        assert error < 1e-5, (sector, "fp32", error)
+        # The default converts the finished block in FP64, so the two must differ.
+        default = run_block(folder / f"chart-save-fp64-{sector}", sector, [48], "cuda", "midpoint", saving)
+        assert not np.array_equal(default, fp32), "IITM_CHART_FINISH had no effect"
+    return worst
 
 
 if __name__ == "__main__":

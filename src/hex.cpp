@@ -359,6 +359,7 @@ struct DeviceChart {
     bool active = false;
     std::vector<int> order;    // device row -> mode of the basis, electric modes first
     std::vector<double> scale; // power-of-two row scale of every mode
+    std::vector<char> adopt;   // modes added by promote: take the first balanced scale without a shift
     std::vector<Wave> waves;   // radial functions of the last layer
     double spread = 0.;        // largest Cholesky pivot ratio seen
 
@@ -392,7 +393,11 @@ struct DeviceChart {
             o.shift = 0;
             if (rescale) {
                 const double fresh = balance(v, w);
-                o.shift = std::ilogb(scale[i]) - std::ilogb(fresh);
+                // An added mode's column is its own regular wave; any column scale is allowed, so it
+                // takes the balanced row scale directly. Shifting its unit entry by the scale ratio
+                // (up to 2^-229 for order 340 at r = 157, ka = 200) would underflow FP32 to zero.
+                const bool added = i < int(adopt.size()) && adopt[i];
+                o.shift = added ? 0 : std::ilogb(scale[i]) - std::ilogb(fresh);
                 scale[i] = fresh;
             }
             const double s = scale[i];
@@ -409,6 +414,8 @@ struct DeviceChart {
             o.momentum = std::sqrt(double(v.l) * (v.l + 1));
             o.weight = float((1. / s) / s);
         }
+        if (rescale)
+            adopt.clear();
         return out;
     }
     void set_order(const Basis &b) {
@@ -442,6 +449,7 @@ struct DeviceChart {
         set_order(b);
         basis = &b;
         scale = chart.scale;
+        adopt.clear();
         std::vector<float> regular(size_t(n) * n), irregular(size_t(n) * n);
 #pragma omp parallel for schedule(static)
         for (int j = 0; j < n; ++j)
@@ -542,6 +550,7 @@ struct DeviceChart {
             return false;
         set_order(b);
         scale = chart.scale;
+        adopt.clear();
         cuda_chart_upload(part, int(n), q, regular, irregular, same_m_pairs(b));
         active = true;
         marched = 1; // the saved chart is orthonormal
@@ -607,8 +616,11 @@ struct DeviceChart {
                 regular[size_t(j) * n + new_row[i]] = old_regular[size_t(j) * n_old + old_row[i]];
                 irregular[size_t(j) * n + new_row[i]] = old_irregular[size_t(j) * n_old + old_row[i]];
             }
-        for (int k = n_old; k < n; ++k)
+        adopt.assign(n, 0);
+        for (int k = n_old; k < n; ++k) {
             regular[size_t(k) * n + new_row[k]] = 1.f;
+            adopt[k] = 1;
+        }
         cuda_chart_upload(part, n, q, regular, irregular, same_m_pairs(b));
         active = true;
         marched = 0; // orthonormalize once with the added columns

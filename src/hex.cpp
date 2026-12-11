@@ -631,10 +631,10 @@ struct DeviceChart {
     }
     const Basis *basis = nullptr;
     const Basis &b_cache() const { return *basis; }
-    void finish(Matrix &t, const Basis &b) {
+    void finish(Matrix &t, const Basis &b, bool fp64) {
         const int n = order.size();
         std::vector<float> y;
-        spread = std::max(spread, cuda_chart_matrix(part, modes(b, false), y));
+        spread = std::max(spread, cuda_chart_matrix(part, modes(b, false), y, fp64));
         t.n = n;
         t.a.assign(size_t(n) * n, Z());
         const Z I(0, 1);
@@ -943,6 +943,13 @@ int main(int argc, char **argv) try {
     const int chart_ortho = std::getenv("IITM_CHART_ORTHO") ? std::stoi(std::getenv("IITM_CHART_ORTHO")) : 4;
     if (chart_ortho < 1)
         throw std::invalid_argument("IITM_CHART_ORTHO must be positive");
+    // Precision of the chart -> T conversion. The complex FP32 LU is about 6x off the march
+    // itself at ka = 200 (9e-5 vs 1.4e-5 after 120 layers, L = 200); the FP64 solve costs
+    // about 6x the FP32 one. "final" (default) uses FP64 only for the block's finished T,
+    // which the average reads; a later process continues from the chart file, not from that T.
+    const std::string chart_finish = std::getenv("IITM_CHART_FINISH") ? std::getenv("IITM_CHART_FINISH") : "final";
+    if (chart_finish != "final" && chart_finish != "fp64" && chart_finish != "fp32")
+        throw std::invalid_argument("IITM_CHART_FINISH expects final, fp64 or fp32");
     DeviceChart charts[2];
     charts[1].part = 1;
     // A chart file continues the march when it belongs to this exact T checkpoint.
@@ -1057,7 +1064,7 @@ int main(int argc, char **argv) try {
                     }
                     weights_sent = true;
                     if (checkpoint) {
-                        chart.finish(part, b);
+                        chart.finish(part, b, chart_finish == "fp64" || (chart_finish == "final" && rad + 1 == nr));
                         for (Z v : part.a)
                             if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
                                 throw std::runtime_error("nonfinite chart checkpoint");

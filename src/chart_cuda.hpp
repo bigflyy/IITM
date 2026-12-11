@@ -38,5 +38,7 @@ double cuda_chart_download(int part, const std::vector<ChartMode> &modes, std::v
 // T-matrix of the chart in device row order, Y = -i B (A + i B/scale^2)^-1,
 // with A, B the balanced regular and irregular coefficients. Returned
 // transposed and in FP32: y[e + n d] = Y(d, e). The device chart stays valid.
-double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y);
+// fp64 solves in complex FP64 on the device (same FP32 chart): the complex FP32 LU is
+// about 9e-5 off at ka = 200, L = 200, the FP64 solve 1.4e-5, at about 6x its time.
+double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y, bool fp64 = false);
 void cuda_chart_release();

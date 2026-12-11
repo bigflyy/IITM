@@ -286,6 +286,27 @@ __global__ void chart_finish_input(const ChartMode *modes, const float *regular,
     m[id] = make_cuFloatComplex(regular[id], b * modes[i].weight);
     r[j + size_t(n) * i] = make_cuFloatComplex(0.f, -b);
 }
+// The same M in FP64 (from the FP32 chart), for the FP64 conversion.
+__global__ void chart_finish_matrix64(const ChartMode *modes, const float *regular, const float *irregular, int n,
+                                      cuDoubleComplex *m) {
+    const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (id >= size_t(n) * n)
+        return;
+    m[id] = make_cuDoubleComplex(regular[id], double(irregular[id]) * modes[id % n].weight);
+}
+// Columns first .. first + count - 1 of R = (-i B)^T, for a chunk of the FP64 solve.
+__global__ void chart_finish_rhs64(const float *irregular, int n, int first, int count, cuDoubleComplex *r) {
+    const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (id >= size_t(n) * count)
+        return;
+    const int j = id % n, i = first + int(id / n);
+    r[id] = make_cuDoubleComplex(0., -double(irregular[i + size_t(n) * j]));
+}
+__global__ void chart_round(const cuDoubleComplex *in, size_t count, cuFloatComplex *out) {
+    const size_t id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (id < count)
+        out[id] = make_cuFloatComplex(float(in[id].x), float(in[id].y));
+}
 inline unsigned chart_blocks(size_t count) { return unsigned((count + 255) / 256); }
 // Right-multiply the chart by the inverse Cholesky factor of its weighted Gram matrix.
 double chart_orthonormalize(ChartStorage &s, ChartPart &p) {
@@ -450,7 +471,7 @@ double cuda_chart_download(int part, const std::vector<ChartMode> &modes, std::v
     CHECK(cudaMemcpy(irregular.data(), p.irregular.p, nn * sizeof(float), cudaMemcpyDeviceToHost));
     return spread;
 }
-double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y) {
+double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vector<float> &y, bool fp64) {
     auto &s = chart_storage();
     auto &d = device();
     auto &p = s.part[part];
@@ -461,6 +482,40 @@ double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vec
     // Free the layer buffers: the two complex matrices need their room.
     for (auto *b : {&s.vt, &s.field, &s.x, &s.vr, &s.coupled, &s.response, &s.radial_field, &s.radial_x})
         b->release();
+    y.resize(2 * nn);
+    if (fp64) {
+        // FP64 LU of M, then the right-hand sides in column chunks of about 512 MB, so the
+        // peak (M in FP64, one chunk, the chart) stays below that of the layers.
+        Buffer<cuDoubleComplex> m, r, work;
+        Buffer<cuFloatComplex> rounded;
+        m.reserve(nn);
+        chart_finish_matrix64<<<chart_blocks(nn), 256>>>(s.modes.p, p.regular.p, p.irregular.p, n, m.p);
+        CHECK(cudaGetLastError());
+        int lwork = 0;
+        CHECK(cusolverDnZgetrf_bufferSize(d.solver, n, n, m.p, n, &lwork));
+        work.reserve(lwork);
+        d.piv.reserve(n);
+        CHECK(cusolverDnZgetrf(d.solver, n, n, m.p, n, work.p, d.piv.p, d.info.p));
+        d.check_info();
+        work.release();
+        const int chunk = int(std::max<size_t>(1, std::min<size_t>(n, (size_t(512) << 20) / (16 * size_t(n)))));
+        r.reserve(size_t(n) * chunk);
+        rounded.reserve(size_t(n) * chunk);
+        for (int first = 0; first < n; first += chunk) {
+            const int count = std::min(chunk, n - first);
+            const size_t size = size_t(n) * count;
+            chart_finish_rhs64<<<chart_blocks(size), 256>>>(p.irregular.p, n, first, count, r.p);
+            CHECK(cudaGetLastError());
+            // Y M = -i B  <=>  M^T Y^T = (-i B)^T, column by column of (-i B)^T.
+            CHECK(cusolverDnZgetrs(d.solver, CUBLAS_OP_T, n, count, m.p, n, d.piv.p, r.p, n, d.info.p));
+            d.check_info();
+            chart_round<<<chart_blocks(size), 256>>>(r.p, size, rounded.p);
+            CHECK(cudaGetLastError());
+            CHECK(cudaMemcpy(y.data() + 2 * size_t(n) * first, rounded.p, size * sizeof(cuFloatComplex),
+                             cudaMemcpyDeviceToHost));
+        }
+        return spread;
+    }
     Buffer<cuFloatComplex> m, r;
     m.reserve(nn);
     r.reserve(nn);
@@ -477,7 +532,6 @@ double cuda_chart_matrix(int part, const std::vector<ChartMode> &modes, std::vec
     // Y M = -i B  <=>  M^T Y^T = (-i B)^T.
     CHECK(cusolverDnCgetrs(d.solver, CUBLAS_OP_T, n, n, m.p, n, d.piv.p, r.p, n, d.info.p));
     d.check_info();
-    y.resize(2 * nn);
     CHECK(cudaMemcpy(y.data(), r.p, nn * sizeof(cuFloatComplex), cudaMemcpyDeviceToHost));
     return spread;
 }

@@ -944,7 +944,11 @@ int main(int argc, char **argv) try {
     // Lossless radial layers can march in a real chart that stays on the device.
     bool chart_mode = device_angles && std::getenv("IITM_CUDA_CHART") && !std::getenv("IITM_CUDA_CHART_OFF") &&
                       !face_normal && !ri.imag();
-    const int chart_ortho = std::getenv("IITM_CHART_ORTHO") ? std::stoi(std::getenv("IITM_CHART_ORTHO")) : 4;
+    // Largest re-orthonormalization interval of the chart (DeviceChart::layer halves it when the chart's
+    // condition passes 64). Default 8 since 2026-12-15: at ka = 200, L = 200, 600 layers, the FP64-finished
+    // block is 6.7e-6 off FP64 at 8 against 7.1e-6 at 4, and a full ka = 200 block on the RTX 3090 Ti takes
+    // 23.4 min instead of 27.9 (one re-orthonormalization costs about 2.7 s at order 368).
+    const int chart_ortho = std::getenv("IITM_CHART_ORTHO") ? std::stoi(std::getenv("IITM_CHART_ORTHO")) : 8;
     if (chart_ortho < 1)
         throw std::invalid_argument("IITM_CHART_ORTHO must be positive");
     // Precision of the chart -> T conversion. The complex FP32 LU is about 6x off the march

@@ -540,12 +540,15 @@ template <class T> void reserve_ahead(Buffer<T> &b, size_t count) {
         b.reserve(std::max(count, b.cap + b.cap / 2));
 }
 enum class ChartMaterial { dense, factored, always, compare };
-// IITM_CHART_MATERIAL: dense (default), factored (per layer, when its flops are lower), factored-always,
+// IITM_CHART_MATERIAL: factored (default: per layer, when its flops are lower), dense, factored-always,
 // or compare (the dense layer, plus the factored product of the same layer measured against it).
+// factored is the default since plan 02 stage C3 (2026-12-15): a full ka = 200 block on the RTX 3090 Ti took
+// 27.9 min against 46.8 with dense, and the whole L = 200 block on the RTX 4070 was closer to FP64 (7.1e-6
+// against 9.6e-6).
 ChartMaterial chart_material() {
     static const ChartMaterial value = [] {
         const char *setting = std::getenv("IITM_CHART_MATERIAL");
-        const std::string s = setting ? setting : "dense";
+        const std::string s = setting ? setting : "factored";
         if (s == "dense")
             return ChartMaterial::dense;
         if (s == "factored")
